@@ -1,0 +1,167 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", "Noto Sans Thai", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Noto Sans Thai", system-ui, -apple-system, sans-serif;
+  --color-midnight: #0E111B;
+  --color-midnight-surface: #171B2A;
+  --color-midnight-elevated: #1E2336;
+  --color-moonlight: #F4EFE6;
+  --color-starlight-muted: #B6B0A4;
+  --color-honey-amber: #E8B86D;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: #0E111B;
+    color: #F4EFE6;
+    color-scheme: dark;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    min-height: 100vh;
+    background-color: #0E111B;
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -10%, rgba(232, 184, 109, 0.08), transparent 70%),
+      radial-gradient(ellipse 60% 45% at 85% 90%, rgba(116, 136, 196, 0.07), transparent 65%);
+    color: #F4EFE6;
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Soft nocturnal starlight twinkle with reduced-motion support */
+@keyframes star-drift {
+  0%, 100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.star-twinkle {
+  animation: star-drift 6s ease-in-out infinite;
+}
+
+@keyframes bedtime-float {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes bedtime-sway {
+  0%, 100% {
+    transform: rotate(-1.6deg) translateY(0px);
+  }
+  50% {
+    transform: rotate(1.6deg) translateY(-3px);
+  }
+}
+
+@keyframes cloud-drift {
+  0%, 100% {
+    transform: translateX(-8px);
+  }
+  50% {
+    transform: translateX(8px);
+  }
+}
+
+@keyframes firefly-glow {
+  0%, 100% {
+    opacity: 0.22;
+    transform: translateY(0px) scale(0.92);
+  }
+  50% {
+    opacity: 0.88;
+    transform: translateY(-5px) scale(1.08);
+  }
+}
+
+.bedtime-float {
+  animation: bedtime-float 7.5s ease-in-out infinite;
+}
+
+.bedtime-sway {
+  animation: bedtime-sway 8.5s ease-in-out infinite;
+  transform-origin: center;
+}
+
+.cloud-drift {
+  animation: cloud-drift 11s ease-in-out infinite;
+}
+
+.firefly-glow {
+  animation: firefly-glow 5.2s ease-in-out infinite;
+}
+
+@keyframes bedtime-ken-burns {
+  0%, 100% {
+    transform: scale(1.06) translate3d(0%, 0%, 0);
+  }
+  50% {
+    transform: scale(1.12) translate3d(-1.2%, -0.8%, 0);
+  }
+}
+
+.bedtime-ken-burns {
+  animation: bedtime-ken-burns 22s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .star-twinkle,
+  .bedtime-float,
+  .bedtime-sway,
+  .cloud-drift,
+  .firefly-glow,
+  .bedtime-ken-burns {
+    animation: none;
+  }
+  .bedtime-ken-burns {
+    transform: scale(1.06);
+  }
+  .star-twinkle {
+    opacity: 0.4;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Custom warm dark range slider for music box volume */
+input[type="range"].lullaby-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(244, 239, 230, 0.14);
+  height: 4px;
+  border-radius: 9999px;
+}
+
+input[type="range"].lullaby-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #E8B86D;
+  cursor: pointer;
+  border: 2px solid #0E111B;
+}
+
+input[type="range"].lullaby-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #E8B86D;
+  cursor: pointer;
+  border: 2px solid #0E111B;
+}

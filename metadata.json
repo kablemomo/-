@@ -1,0 +1,8 @@
+{
+  "name": "นิทานก่อนนอน 2 ภาษา",
+  "description": "แอปอ่านนิทานก่อนนอนสำหรับเด็ก 2 ภาษา (ไทย-อังกฤษ) พร้อมภาพประกอบอบอุ่น สร้างนิทานใหม่ด้วย AI และเสียงกล่องดนตรีกล่อมนอนเบาๆ",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
