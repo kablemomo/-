@@ -15,19 +15,22 @@ import {
 } from 'lucide-react';
 import type { BedtimeStory, ReadingLanguageMode, VocabularyItem } from '../types/story';
 import {
+  buildTtsCacheKey,
   getCachedTtsAudio,
+  getGeminiTtsCooldownRemainingMs,
+  getPreferredVoiceEngine,
   isDeviceSpeechSupported,
+  markGeminiTtsCooldown,
   setCachedTtsAudio,
+  setPreferredVoiceEngine,
   speakWithDeviceVoice,
   stopDeviceSpeech,
+  unlockDeviceSpeech,
+  warmUpDeviceSpeechVoices,
 } from '../audio/ttsCache';
 import { StoryIllustration } from './StoryIllustration';
 import { VocabularyGame, extractStoryVocabulary } from './VocabularyGame';
-import {
-  MissingStaticApiKeyError,
-  QuotaExhaustedError,
-  narrateTextRequest,
-} from '../services/storyApi';
+import { QuotaExhaustedError, narrateTextRequest } from '../services/storyApi';
 
 interface StoryReaderProps {
   story: BedtimeStory;
@@ -136,7 +139,7 @@ export function StoryReader({
   const [pageIndex, setPageIndex] = useState(-1);
   const [fontSize, setFontSize] = useState<FontSizeLevel>('md');
   const [voice, setVoice] = useState<NarratorVoice>('Kore');
-  const [voiceEngine, setVoiceEngine] = useState<VoiceEngine>('gemini');
+  const [voiceEngine, setVoiceEngine] = useState<VoiceEngine>(() => getPreferredVoiceEngine());
   const [bilingualAudio, setBilingualAudio] = useState<BilingualAudioChoice>('th');
   const [autoAdvance, setAutoAdvance] = useState(true);
   const [loopStory, setLoopStory] = useState(false);
@@ -145,7 +148,6 @@ export function StoryReader({
   const [narrationNotice, setNarrationNotice] = useState<string | null>(null);
   const [narrationError, setNarrationError] = useState<string | null>(null);
 
-  const audioCacheRef = useRef<Map<string, string>>(new Map());
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
   const playbackTokenRef = useRef(0);
   const autoTriggerPageRef = useRef<number | null>(null);
@@ -170,11 +172,24 @@ export function StoryReader({
   }, []);
 
   useEffect(() => {
+    warmUpDeviceSpeechVoices();
+  }, []);
+
+  useEffect(() => {
     stopNarration();
     setReaderView(initialView);
     setPageIndex(-1);
     skipTitleLeadInRef.current = false;
     setNarrationError(null);
+    const preferred = getPreferredVoiceEngine();
+    setVoiceEngine(preferred);
+    if (getGeminiTtsCooldownRemainingMs() > 0 && isDeviceSpeechSupported()) {
+      setNarrationNotice(
+        'โควตาเสียงพากย์ AI เต็มชั่วคราว — ระบบใช้เสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติ (คลิปที่เคยฟังแล้วจะยังเล่นเสียงเดิมได้)'
+      );
+    } else {
+      setNarrationNotice(null);
+    }
   }, [story.id, initialView, stopNarration]);
 
   useEffect(() => {
@@ -187,16 +202,11 @@ export function StoryReader({
     async (
       text: string,
       lang: 'th' | 'en' | 'bilingual',
-      selectedVoice: NarratorVoice,
-      cacheId: string
+      selectedVoice: NarratorVoice
     ): Promise<string> => {
-      const cacheKey = `${story.id}:${cacheId}:${lang}:${selectedVoice}`;
-      const cached = audioCacheRef.current.get(cacheKey);
-      if (cached) return cached;
-
+      const cacheKey = buildTtsCacheKey(selectedVoice, lang, text);
       const persisted = await getCachedTtsAudio(cacheKey);
       if (persisted) {
-        audioCacheRef.current.set(cacheKey, persisted);
         return persisted;
       }
 
@@ -207,11 +217,10 @@ export function StoryReader({
       });
 
       const dataUrl = `data:${payload.mimeType || 'audio/wav'};base64,${payload.audioBase64}`;
-      audioCacheRef.current.set(cacheKey, dataUrl);
       void setCachedTtsAudio(cacheKey, dataUrl);
       return dataUrl;
     },
-    [story.id]
+    []
   );
 
   const playSingleClip = useCallback((dataUrl: string, token: number): Promise<boolean> => {
@@ -247,6 +256,7 @@ export function StoryReader({
 
   const handleWordPronounce = useCallback(
     async (word: VocabularyItem, forcedLang?: 'th' | 'en' | 'bilingual') => {
+      unlockDeviceSpeech();
       stopNarration();
       const token = playbackTokenRef.current;
       setNarrationError(null);
@@ -263,7 +273,19 @@ export function StoryReader({
             : `${word.wordTh} ... ${word.wordEn}`;
 
       try {
-        if (voiceEngine === 'device') {
+        const cacheKey = buildTtsCacheKey(voice, lang, spokenText);
+        const cachedClip = await getCachedTtsAudio(cacheKey);
+        if (playbackTokenRef.current !== token) return;
+
+        // Always play cached AI clip immediately when available (even during API cooldown)
+        if (cachedClip && (voiceEngine === 'gemini' || getGeminiTtsCooldownRemainingMs() > 0)) {
+          await playSingleClip(cachedClip, token);
+          if (playbackTokenRef.current !== token) return;
+          setActiveWordId(null);
+          return;
+        }
+
+        if (voiceEngine === 'device' || getGeminiTtsCooldownRemainingMs() > 0) {
           await speakWithDeviceVoice({
             text: spokenText,
             lang,
@@ -275,7 +297,7 @@ export function StoryReader({
           return;
         }
 
-        const dataUrl = await fetchClipDataUrl(spokenText, lang, voice, `word-${word.id}`);
+        const dataUrl = await fetchClipDataUrl(spokenText, lang, voice);
         if (playbackTokenRef.current !== token) return;
 
         await playSingleClip(dataUrl, token);
@@ -283,14 +305,19 @@ export function StoryReader({
         setActiveWordId(null);
       } catch (err) {
         if (playbackTokenRef.current !== token) return;
-        if (
-          (err instanceof QuotaExhaustedError || err instanceof MissingStaticApiKeyError) &&
-          isDeviceSpeechSupported()
-        ) {
+        if (err instanceof QuotaExhaustedError) {
+          markGeminiTtsCooldown();
+        }
+        if (isDeviceSpeechSupported()) {
+          const reason =
+            err instanceof Error && err.message
+              ? err.message
+              : 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
           setNarrationNotice(
-            `${err.message} — ระบบสลับเป็นเสียงอ่านจากอุปกรณ์ให้ชั่วคราวเพื่อให้ฟังต่อได้ทันที`
+            `${reason} — ระบบสลับเป็นเสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติเพื่อให้ฟังต่อได้ทันที`
           );
           setVoiceEngine('device');
+          setPreferredVoiceEngine('device');
           try {
             await speakWithDeviceVoice({
               text: spokenText,
@@ -319,12 +346,13 @@ export function StoryReader({
 
   const startNarrationForIndex = useCallback(
     async (targetIndex: number) => {
+      unlockDeviceSpeech();
       stopNarration();
       const token = playbackTokenRef.current;
       setNarrationError(null);
       setNarrationStatus('loading');
 
-      let sequence: Array<{ lang: 'th' | 'en'; text: string; cacheId: string }> = [];
+      let sequence: Array<{ lang: 'th' | 'en'; text: string }> = [];
 
       if (targetIndex === -1) {
         const titleThText = `เรื่อง ${story.titleTh}`;
@@ -332,20 +360,23 @@ export function StoryReader({
 
         sequence =
           languageMode === 'th'
-            ? [{ lang: 'th', text: titleThText, cacheId: 'cover-th' }]
+            ? [{ lang: 'th', text: titleThText }]
             : languageMode === 'en'
-              ? [{ lang: 'en', text: titleEnText, cacheId: 'cover-en' }]
+              ? [{ lang: 'en', text: titleEnText }]
               : bilingualAudio === 'th'
-                ? [{ lang: 'th', text: titleThText, cacheId: 'cover-th' }]
+                ? [{ lang: 'th', text: titleThText }]
                 : bilingualAudio === 'en'
-                  ? [{ lang: 'en', text: titleEnText, cacheId: 'cover-en' }]
+                  ? [{ lang: 'en', text: titleEnText }]
                   : [
-                      { lang: 'th', text: titleThText, cacheId: 'cover-th' },
-                      { lang: 'en', text: titleEnText, cacheId: 'cover-en' },
+                      { lang: 'th', text: titleThText },
+                      { lang: 'en', text: titleEnText },
                     ];
       } else {
         const targetPage = pages[targetIndex];
-        if (!targetPage) return;
+        if (!targetPage) {
+          setNarrationStatus('idle');
+          return;
+        }
 
         const targetIsFirst = targetIndex === 0;
         const targetIsLast = targetIndex === pages.length - 1;
@@ -357,20 +388,19 @@ export function StoryReader({
 
         const thFull = includeTitleLead ? `เรื่อง ${story.titleTh} ... ${baseTh}` : baseTh;
         const enFull = includeTitleLead ? `Story: ${story.titleEn} ... ${baseEn}` : baseEn;
-        const suffix = includeTitleLead ? 'with-title' : 'body';
 
         sequence =
           languageMode === 'th'
-            ? [{ lang: 'th', text: thFull, cacheId: `p${targetIndex}-${suffix}` }]
+            ? [{ lang: 'th', text: thFull }]
             : languageMode === 'en'
-              ? [{ lang: 'en', text: enFull, cacheId: `p${targetIndex}-${suffix}` }]
+              ? [{ lang: 'en', text: enFull }]
               : bilingualAudio === 'th'
-                ? [{ lang: 'th', text: thFull, cacheId: `p${targetIndex}-${suffix}` }]
+                ? [{ lang: 'th', text: thFull }]
                 : bilingualAudio === 'en'
-                  ? [{ lang: 'en', text: enFull, cacheId: `p${targetIndex}-${suffix}` }]
+                  ? [{ lang: 'en', text: enFull }]
                   : [
-                      { lang: 'th', text: thFull, cacheId: `p${targetIndex}-${suffix}` },
-                      { lang: 'en', text: enFull, cacheId: `p${targetIndex}-${suffix}` },
+                      { lang: 'th', text: thFull },
+                      { lang: 'en', text: enFull },
                     ];
       }
 
@@ -380,11 +410,42 @@ export function StoryReader({
         for (let i = 0; i < sequence.length; i += 1) {
           if (playbackTokenRef.current !== token) return;
           const item = sequence[i];
+          const itemCacheKey = buildTtsCacheKey(voice, item.lang, item.text);
+          const cachedClip = await getCachedTtsAudio(itemCacheKey);
+          if (playbackTokenRef.current !== token) return;
 
-          if (activeEngine === 'gemini') {
+          if (cachedClip && (activeEngine === 'gemini' || getGeminiTtsCooldownRemainingMs() > 0)) {
+            setNarrationStatus('playing');
+            try {
+              const completedCached = await playSingleClip(cachedClip, token);
+              if (!completedCached || playbackTokenRef.current !== token) return;
+              if (i < sequence.length - 1) {
+                await new Promise((r) => window.setTimeout(r, 550));
+              }
+              continue;
+            } catch (cachePlayErr) {
+              if (playbackTokenRef.current !== token) return;
+              if (isDeviceSpeechSupported()) {
+                const completedFallback = await speakWithDeviceVoice({
+                  text: item.text,
+                  lang: item.lang,
+                  voiceTone: voice,
+                  shouldContinue: () => playbackTokenRef.current === token,
+                });
+                if (!completedFallback || playbackTokenRef.current !== token) return;
+                if (i < sequence.length - 1) {
+                  await new Promise((r) => window.setTimeout(r, 550));
+                }
+                continue;
+              }
+              throw cachePlayErr;
+            }
+          }
+
+          if (activeEngine === 'gemini' && getGeminiTtsCooldownRemainingMs() === 0) {
             try {
               setNarrationStatus('loading');
-              const dataUrl = await fetchClipDataUrl(item.text, item.lang, voice, item.cacheId);
+              const dataUrl = await fetchClipDataUrl(item.text, item.lang, voice);
               if (playbackTokenRef.current !== token) return;
 
               setNarrationStatus('playing');
@@ -392,14 +453,19 @@ export function StoryReader({
               if (!completed || playbackTokenRef.current !== token) return;
             } catch (err) {
               if (playbackTokenRef.current !== token) return;
-              if (
-                (err instanceof QuotaExhaustedError || err instanceof MissingStaticApiKeyError) &&
-                isDeviceSpeechSupported()
-              ) {
+              if (err instanceof QuotaExhaustedError) {
+                markGeminiTtsCooldown();
+              }
+              if (isDeviceSpeechSupported()) {
+                const reason =
+                  err instanceof Error && err.message
+                    ? err.message
+                    : 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
                 setNarrationNotice(
-                  `${err.message} — ระบบสลับเป็นเสียงอ่านจากอุปกรณ์ให้ชั่วคราวเพื่อให้ฟังนิทานต่อได้ทันที`
+                  `${reason} — ระบบสลับเป็นเสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติเพื่อให้ฟังนิทานต่อได้ทันที`
                 );
                 setVoiceEngine('device');
+                setPreferredVoiceEngine('device');
                 activeEngine = 'device';
 
                 setNarrationStatus('playing');
@@ -979,6 +1045,7 @@ export function StoryReader({
                       stopNarration();
                       setNarrationNotice(null);
                       setNarrationError(null);
+                      setPreferredVoiceEngine('gemini');
                       setVoiceEngine('gemini');
                     }}
                     className={`min-h-[32px] rounded-md px-2.5 py-1 text-[11px] transition-colors whitespace-nowrap shrink-0 ${
@@ -995,6 +1062,7 @@ export function StoryReader({
                       stopNarration();
                       setNarrationNotice(null);
                       setNarrationError(null);
+                      setPreferredVoiceEngine('device');
                       setVoiceEngine('device');
                     }}
                     className={`min-h-[32px] rounded-md px-2.5 py-1 text-[11px] transition-colors whitespace-nowrap shrink-0 ${

@@ -1,9 +1,83 @@
 const DB_NAME = 'dara-storylight-tts-cache';
 const STORE_NAME = 'clips';
 const DB_VERSION = 1;
-const MAX_LOCAL_CLIPS = 120;
+const MAX_LOCAL_CLIPS = 250;
+const COOLDOWN_STORAGE_KEY = 'dara_gemini_tts_cooldown_until';
+const ENGINE_STORAGE_KEY = 'dara_preferred_voice_engine';
+const DEFAULT_COOLDOWN_MS = 15 * 60 * 1000;
 
+const memoryAudioCache = new Map<string, string>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+let speechSessionId = 0;
+let hasUnlockedSpeech = false;
+
+export function buildTtsCacheKey(
+  voice: 'Kore' | 'Charon',
+  lang: 'th' | 'en' | 'bilingual',
+  text: string
+): string {
+  return `${voice}:${lang}:${text.trim()}`;
+}
+
+export function getGeminiTtsCooldownRemainingMs(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.sessionStorage.getItem(COOLDOWN_STORAGE_KEY);
+    if (!raw) return 0;
+    const until = Number(raw);
+    if (!Number.isFinite(until) || until <= Date.now()) {
+      window.sessionStorage.removeItem(COOLDOWN_STORAGE_KEY);
+      return 0;
+    }
+    return until - Date.now();
+  } catch {
+    return 0;
+  }
+}
+
+export function markGeminiTtsCooldown(durationMs = DEFAULT_COOLDOWN_MS): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(COOLDOWN_STORAGE_KEY, String(Date.now() + durationMs));
+    window.sessionStorage.setItem(ENGINE_STORAGE_KEY, 'device');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearGeminiTtsCooldown(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(COOLDOWN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getPreferredVoiceEngine(): 'gemini' | 'device' {
+  if (typeof window === 'undefined') return 'gemini';
+  if (getGeminiTtsCooldownRemainingMs() > 0) return 'device';
+  try {
+    const saved = window.sessionStorage.getItem(ENGINE_STORAGE_KEY);
+    if (saved === 'device' || saved === 'gemini') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'gemini';
+}
+
+export function setPreferredVoiceEngine(engine: 'gemini' | 'device'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(ENGINE_STORAGE_KEY, engine);
+    if (engine === 'gemini') {
+      clearGeminiTtsCooldown();
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function openTtsDb(): Promise<IDBDatabase | null> {
   if (typeof window === 'undefined' || !('indexedDB' in window)) {
@@ -32,6 +106,9 @@ function openTtsDb(): Promise<IDBDatabase | null> {
 }
 
 export async function getCachedTtsAudio(key: string): Promise<string | null> {
+  const mem = memoryAudioCache.get(key);
+  if (mem) return mem;
+
   const db = await openTtsDb();
   if (!db) return null;
 
@@ -42,7 +119,11 @@ export async function getCachedTtsAudio(key: string): Promise<string | null> {
       const req = store.get(key);
       req.onsuccess = () => {
         const record = req.result as { dataUrl?: string } | undefined;
-        resolve(typeof record?.dataUrl === 'string' ? record.dataUrl : null);
+        const dataUrl = typeof record?.dataUrl === 'string' ? record.dataUrl : null;
+        if (dataUrl) {
+          memoryAudioCache.set(key, dataUrl);
+        }
+        resolve(dataUrl);
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -52,6 +133,14 @@ export async function getCachedTtsAudio(key: string): Promise<string | null> {
 }
 
 export async function setCachedTtsAudio(key: string, dataUrl: string): Promise<void> {
+  if (memoryAudioCache.size >= MAX_LOCAL_CLIPS) {
+    const oldest = memoryAudioCache.keys().next().value;
+    if (oldest) {
+      memoryAudioCache.delete(oldest);
+    }
+  }
+  memoryAudioCache.set(key, dataUrl);
+
   const db = await openTtsDb();
   if (!db) return;
 
@@ -82,13 +171,54 @@ export async function setCachedTtsAudio(key: string, dataUrl: string): Promise<v
 }
 
 export function isDeviceSpeechSupported(): boolean {
-  return typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined';
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
+}
+
+export function warmUpDeviceSpeechVoices(): void {
+  if (!isDeviceSpeechSupported()) return;
+  try {
+    window.speechSynthesis.getVoices();
+  } catch {
+    // Ignore warm-up errors
+  }
+}
+
+export function unlockDeviceSpeech(): void {
+  if (!isDeviceSpeechSupported() || hasUnlockedSpeech) return;
+  hasUnlockedSpeech = true;
+  try {
+    const synth = window.speechSynthesis;
+    synth.getVoices();
+    if (synth.paused) {
+      synth.resume();
+    }
+    const isSafariOrIOS =
+      typeof navigator !== 'undefined' &&
+      (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+        /^((?!chrome|android).)*safari/i.test(navigator.userAgent));
+    if (isSafariOrIOS && !synth.speaking && !synth.pending) {
+      const primer = new SpeechSynthesisUtterance('');
+      primer.volume = 0;
+      primer.rate = 10;
+      synth.speak(primer);
+    }
+  } catch {
+    // Ignore unlock errors
+  }
 }
 
 export function stopDeviceSpeech(): void {
+  speechSessionId += 1;
+  activeUtterance = null;
   if (isDeviceSpeechSupported()) {
     try {
-      window.speechSynthesis.cancel();
+      if (window.speechSynthesis.speaking || window.speechSynthesis.pending || window.speechSynthesis.paused) {
+        window.speechSynthesis.cancel();
+      }
     } catch {
       // Ignore cancel errors
     }
@@ -110,7 +240,7 @@ async function getAvailableVoices(): Promise<SpeechSynthesisVoice[]> {
     };
     const onVoicesChanged = () => finish();
     window.speechSynthesis.addEventListener?.('voiceschanged', onVoicesChanged);
-    window.setTimeout(finish, 260);
+    window.setTimeout(finish, 220);
   });
 }
 
@@ -134,7 +264,11 @@ function pickVoice(
     }
   } else {
     const preferredTh = candidates.find(
-      (v) => v.name.includes('Premwadee') || v.name.includes('Kanya') || v.name.includes('Google')
+      (v) =>
+        v.name.includes('Premwadee') ||
+        v.name.includes('Niwat') ||
+        v.name.includes('Kanya') ||
+        v.name.includes('Google')
     );
     if (preferredTh) return preferredTh;
   }
@@ -178,10 +312,14 @@ function speakChunk(
   lang: 'th' | 'en',
   voiceObj: SpeechSynthesisVoice | undefined,
   voiceTone: 'Kore' | 'Charon',
-  shouldContinue: () => boolean
+  sessionId: number,
+  shouldContinue: () => boolean,
+  allowVoiceRetry = true
 ): Promise<boolean> {
+  const isStillActive = () => speechSessionId === sessionId && shouldContinue();
+
   return new Promise((resolve, reject) => {
-    if (!shouldContinue()) {
+    if (!isStillActive()) {
       resolve(false);
       return;
     }
@@ -191,41 +329,109 @@ function speakChunk(
     if (voiceObj) {
       utterance.voice = voiceObj;
     }
-    utterance.rate = lang === 'th' ? 0.88 : 0.84;
+    utterance.rate = lang === 'th' ? 0.9 : 0.86;
     utterance.pitch = voiceTone === 'Charon' ? 0.92 : 1.02;
-    utterance.volume = 0.92;
+    utterance.volume = 0.95;
+
+    // Keep strong module reference so Chromium GC never drops the utterance mid-speech
+    activeUtterance = utterance;
 
     let finished = false;
+    let sawSpeaking = false;
+    const maxDurationMs = Math.max(7000, chunk.length * 220);
+    const startedAt = Date.now();
+
+    const cleanup = () => {
+      window.clearInterval(heartbeat);
+      if (activeUtterance === utterance) {
+        activeUtterance = null;
+      }
+    };
+
     const heartbeat = window.setInterval(() => {
-      if (!shouldContinue()) {
-        window.clearInterval(heartbeat);
-        stopDeviceSpeech();
+      if (!isStillActive()) {
+        cleanup();
+        // Only cancel speechSynthesis if no newer speech session has already taken over
+        if (speechSessionId === sessionId) {
+          stopDeviceSpeech();
+        }
         if (!finished) {
           finished = true;
           resolve(false);
+        }
+        return;
+      }
+
+      const synth = window.speechSynthesis;
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {
+          // Ignore resume failure
+        }
+      }
+      if (synth.speaking) {
+        sawSpeaking = true;
+      }
+
+      const elapsed = Date.now() - startedAt;
+      // Guard against browser speechSynthesis engines where onend misses or speak() finishes/drops silently
+      if (
+        (sawSpeaking && !synth.speaking && !synth.pending && elapsed > 450) ||
+        (!sawSpeaking && !synth.speaking && !synth.pending && elapsed > 1800) ||
+        elapsed > maxDurationMs
+      ) {
+        cleanup();
+        if (!finished) {
+          finished = true;
+          resolve(isStillActive());
         }
       }
     }, 150);
 
     utterance.onend = () => {
-      window.clearInterval(heartbeat);
+      cleanup();
       if (finished) return;
       finished = true;
-      resolve(shouldContinue());
+      resolve(isStillActive());
     };
 
     utterance.onerror = (event) => {
-      window.clearInterval(heartbeat);
+      cleanup();
       if (finished) return;
       finished = true;
-      if (event.error === 'canceled' || event.error === 'interrupted' || !shouldContinue()) {
+      if (event.error === 'canceled' || event.error === 'interrupted' || !isStillActive()) {
         resolve(false);
-      } else {
-        reject(new Error('ไม่สามารถใช้เสียงอ่านจากอุปกรณ์ได้ในขณะนี้'));
+        return;
       }
+      if (
+        allowVoiceRetry &&
+        voiceObj &&
+        (event.error === 'voice-unavailable' || event.error === 'language-unavailable')
+      ) {
+        void speakChunk(chunk, lang, undefined, voiceTone, sessionId, shouldContinue, false)
+          .then(resolve)
+          .catch(reject);
+        return;
+      }
+      reject(new Error('ไม่สามารถใช้เสียงอ่านจากอุปกรณ์ได้ในขณะนี้'));
     };
 
-    window.speechSynthesis.speak(utterance);
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+      window.speechSynthesis.speak(utterance);
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      cleanup();
+      if (!finished) {
+        finished = true;
+        reject(new Error('ไม่สามารถเปิดเสียงอ่านจากอุปกรณ์ได้ในขณะนี้'));
+      }
+    }
   });
 }
 
@@ -239,14 +445,29 @@ export async function speakWithDeviceVoice(options: {
     throw new Error('เบราว์เซอร์นี้ไม่รองรับเสียงอ่านจากอุปกรณ์');
   }
 
+  const wasActive =
+    window.speechSynthesis.speaking ||
+    window.speechSynthesis.pending ||
+    window.speechSynthesis.paused;
+
   stopDeviceSpeech();
+  const sessionId = speechSessionId;
+  if (wasActive) {
+    // Allow Chromium/WebKit a short beat after cancel() so the new utterance is never dropped
+    await new Promise((r) => window.setTimeout(r, 50));
+  }
+  if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
+
   const voices = await getAvailableVoices();
-  if (!options.shouldContinue()) return false;
+  if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
 
   const segments: Array<{ text: string; lang: 'th' | 'en' }> = [];
 
   if (options.lang === 'bilingual') {
-    const parts = options.text.split(/\s*\.\.\.\s*/).map((p) => p.trim()).filter(Boolean);
+    const parts = options.text
+      .split(/\s*\.\.\.\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
     if (parts.length >= 2) {
       segments.push({ text: parts[0], lang: 'th' });
       segments.push({ text: parts.slice(1).join(' '), lang: 'en' });
@@ -264,15 +485,22 @@ export async function speakWithDeviceVoice(options: {
     const chunks = splitIntoBedtimeChunks(seg.text);
 
     for (const chunk of chunks) {
-      if (!options.shouldContinue()) return false;
-      const ok = await speakChunk(chunk, seg.lang, voiceObj, options.voiceTone, options.shouldContinue);
+      if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
+      const ok = await speakChunk(
+        chunk,
+        seg.lang,
+        voiceObj,
+        options.voiceTone,
+        sessionId,
+        options.shouldContinue
+      );
       if (!ok) return false;
     }
 
-    if (sIdx < segments.length - 1 && options.shouldContinue()) {
-      await new Promise((r) => window.setTimeout(r, 320));
+    if (sIdx < segments.length - 1 && speechSessionId === sessionId && options.shouldContinue()) {
+      await new Promise((r) => window.setTimeout(r, 280));
     }
   }
 
-  return options.shouldContinue();
+  return speechSessionId === sessionId && options.shouldContinue();
 }
