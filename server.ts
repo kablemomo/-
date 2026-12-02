@@ -493,6 +493,90 @@ async function createServer() {
     }
   });
 
+  const mp3BufferCache = new Map<string, Buffer>();
+
+  app.get('/api/stories/tts-mp3', async (req, res) => {
+    try {
+      const rawQ = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const rawTl = typeof req.query.tl === 'string' ? req.query.tl.trim().toLowerCase() : 'th';
+      const tl = rawTl.startsWith('en') ? 'en' : 'th';
+      const q = rawQ.slice(0, 200);
+
+      if (!q) {
+        res.status(400).json({ error: 'Missing q parameter' });
+        return;
+      }
+
+      const mp3CacheKey = `mp3:${tl}:${q}`;
+      const memHit = mp3BufferCache.get(mp3CacheKey);
+      if (memHit) {
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(memHit);
+        return;
+      }
+
+      const diskMp3Path = getTtsDiskPath(mp3CacheKey).replace(/\.b64$/, '.mp3');
+      if (fs.existsSync(diskMp3Path)) {
+        try {
+          const diskBytes = fs.readFileSync(diskMp3Path);
+          if (diskBytes.length > 0) {
+            mp3BufferCache.set(mp3CacheKey, diskBytes);
+            res.setHeader('Content-Type', 'audio/mpeg');
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.send(diskBytes);
+            return;
+          }
+        } catch {
+          // Ignore unreadable disk cache
+        }
+      }
+
+      const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+        tl
+      )}&q=${encodeURIComponent(q)}`;
+
+      const upstream = await fetch(ttsUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          Referer: 'https://translate.google.com/',
+        },
+      });
+
+      if (!upstream.ok) {
+        res.status(502).json({ error: 'Upstream TTS unavailable' });
+        return;
+      }
+
+      const arrayBuf = await upstream.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      if (buffer.length === 0) {
+        res.status(502).json({ error: 'Empty TTS audio' });
+        return;
+      }
+
+      if (mp3BufferCache.size >= 250) {
+        const oldest = mp3BufferCache.keys().next().value;
+        if (oldest) mp3BufferCache.delete(oldest);
+      }
+      mp3BufferCache.set(mp3CacheKey, buffer);
+
+      try {
+        fs.writeFileSync(diskMp3Path, buffer);
+      } catch {
+        // Non-fatal
+      }
+
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(buffer);
+    } catch (error) {
+      console.warn('MP3 TTS proxy failed:', error instanceof Error ? error.message : String(error));
+      res.status(502).json({ error: 'Failed to fetch TTS MP3' });
+    }
+  });
+
   const distPath = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distPath, 'index.html');
   const isRunningViaTsx = process.execArgv.some((arg) => arg.includes('tsx'));

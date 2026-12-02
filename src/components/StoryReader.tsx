@@ -16,17 +16,21 @@ import {
 import type { BedtimeStory, ReadingLanguageMode, VocabularyItem } from '../types/story';
 import {
   buildTtsCacheKey,
-  checkThaiDeviceVoiceSupport,
+  fetchFallbackMp3DataUrl,
   getCachedTtsAudio,
   getGeminiTtsCooldownRemainingMs,
   getPreferredVoiceEngine,
   isDeviceSpeechSupported,
   markGeminiTtsCooldown,
+  prefetchFallbackMp3,
   setCachedTtsAudio,
   setPreferredVoiceEngine,
   speakWithDeviceVoice,
+  splitIntoShortTtsChunks,
+  splitSpeechSegments,
   stopDeviceSpeech,
   unlockDeviceSpeech,
+  unlockHtmlAudioElement,
   warmUpDeviceSpeechVoices,
 } from '../audio/ttsCache';
 import { StoryIllustration } from './StoryIllustration';
@@ -150,7 +154,7 @@ export function StoryReader({
   const [missingThaiDeviceVoice, setMissingThaiDeviceVoice] = useState(false);
   const [narrationError, setNarrationError] = useState<string | null>(null);
 
-  const audioElementRef = useRef<HTMLAudioElement | null>(null);
+  const sharedAudioRef = useRef<HTMLAudioElement | null>(null);
   const playbackTokenRef = useRef(0);
   const autoTriggerPageRef = useRef<number | null>(null);
   const skipTitleLeadInRef = useRef(false);
@@ -163,10 +167,15 @@ export function StoryReader({
   const stopNarration = useCallback(() => {
     playbackTokenRef.current += 1;
     autoTriggerPageRef.current = null;
-    if (audioElementRef.current) {
-      audioElementRef.current.pause();
-      audioElementRef.current.currentTime = 0;
-      audioElementRef.current = null;
+    if (sharedAudioRef.current) {
+      sharedAudioRef.current.onended = null;
+      sharedAudioRef.current.onerror = null;
+      sharedAudioRef.current.pause();
+      try {
+        sharedAudioRef.current.currentTime = 0;
+      } catch {
+        // Ignore seek reset error on unbuffered source
+      }
     }
     stopDeviceSpeech();
     setActiveWordId(null);
@@ -174,26 +183,7 @@ export function StoryReader({
   }, []);
 
   useEffect(() => {
-    let active = true;
     warmUpDeviceSpeechVoices();
-
-    const syncThaiVoiceAvailability = () => {
-      void checkThaiDeviceVoiceSupport().then((res) => {
-        if (!active) return;
-        setMissingThaiDeviceVoice(res.supported && !res.hasThaiVoice);
-      });
-    };
-
-    syncThaiVoiceAvailability();
-    if (isDeviceSpeechSupported()) {
-      window.speechSynthesis.addEventListener?.('voiceschanged', syncThaiVoiceAvailability);
-    }
-    return () => {
-      active = false;
-      if (isDeviceSpeechSupported()) {
-        window.speechSynthesis.removeEventListener?.('voiceschanged', syncThaiVoiceAvailability);
-      }
-    };
   }, []);
 
   useEffect(() => {
@@ -202,11 +192,12 @@ export function StoryReader({
     setPageIndex(-1);
     skipTitleLeadInRef.current = false;
     setNarrationError(null);
+    setMissingThaiDeviceVoice(false);
     const preferred = getPreferredVoiceEngine();
     setVoiceEngine(preferred);
-    if (getGeminiTtsCooldownRemainingMs() > 0 && isDeviceSpeechSupported()) {
+    if (getGeminiTtsCooldownRemainingMs() > 0) {
       setNarrationNotice(
-        'โควตาเสียงพากย์ AI เต็มชั่วคราว — ระบบใช้เสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติ (คลิปที่เคยฟังแล้วจะยังเล่นเสียงเดิมได้)'
+        'โควตาเสียงพากย์ AI เต็มชั่วคราว — ระบบใช้เสียงพากย์ MP3 สำรองให้อัตโนมัติ เพื่อให้ฟังนิทานต่อเนื่องได้ทุกเครื่องค่ะ'
       );
     } else {
       setNarrationNotice(null);
@@ -251,32 +242,113 @@ export function StoryReader({
         return;
       }
 
-      const audio = new Audio(dataUrl);
-      audio.volume = 0.92;
-      audioElementRef.current = audio;
+      const audio = sharedAudioRef.current ?? new Audio();
+      sharedAudioRef.current = audio;
+
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.muted = false;
+      audio.volume = 0.94;
+      audio.src = dataUrl;
 
       audio.onended = () => {
-        if (audioElementRef.current === audio) {
-          audioElementRef.current = null;
-        }
+        audio.onended = null;
+        audio.onerror = null;
         resolve(playbackTokenRef.current === token);
       };
 
       audio.onerror = () => {
-        if (audioElementRef.current === audio) {
-          audioElementRef.current = null;
-        }
+        audio.onended = null;
+        audio.onerror = null;
         reject(new Error('ไม่สามารถเล่นไฟล์เสียงพากย์ได้'));
       };
 
       void audio.play().catch((err) => {
-        reject(err instanceof Error ? err : new Error('เบราว์เซอร์ไม่อนุญาตให้เล่นเสียงอัตโนมัติ'));
+        audio.onended = null;
+        audio.onerror = null;
+        const isNotAllowed = err instanceof Error && err.name === 'NotAllowedError';
+        reject(
+          new Error(
+            isNotAllowed
+              ? 'เบราว์เซอร์บนมือถือบล็อกการเล่นเสียงอัตโนมัติ — กรุณาแตะปุ่ม "ทดสอบเสียง" หรือ "เปิดเสียงพากย์ให้ฟัง" ค่ะ'
+              : err instanceof Error
+                ? err.message
+                : 'ไม่สามารถเล่นไฟล์เสียงพากย์ได้'
+          )
+        );
       });
     });
   }, []);
 
+  const playMp3BackupNarration = useCallback(
+    async (
+      text: string,
+      lang: 'th' | 'en' | 'bilingual',
+      token: number,
+      onChunkStarted?: () => void
+    ): Promise<boolean> => {
+      const segments = splitSpeechSegments(text, lang);
+      if (segments.length === 0) return true;
+
+      try {
+        for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+          const seg = segments[sIdx];
+          const chunks = splitIntoShortTtsChunks(seg.text, 145);
+
+          for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+            if (playbackTokenRef.current !== token) return false;
+            const chunk = chunks[cIdx];
+
+            if (cIdx + 1 < chunks.length) {
+              prefetchFallbackMp3(chunks[cIdx + 1], seg.lang);
+            }
+
+            const mp3Url = await fetchFallbackMp3DataUrl(chunk, seg.lang);
+            if (playbackTokenRef.current !== token) return false;
+
+            onChunkStarted?.();
+            const completed = await playSingleClip(mp3Url, token);
+            if (!completed || playbackTokenRef.current !== token) return false;
+
+            if (cIdx < chunks.length - 1) {
+              await new Promise((r) => window.setTimeout(r, 60));
+            }
+          }
+
+          if (sIdx < segments.length - 1 && playbackTokenRef.current === token) {
+            await new Promise((r) => window.setTimeout(r, 320));
+          }
+        }
+
+        return playbackTokenRef.current === token;
+      } catch (mp3Err) {
+        if (playbackTokenRef.current !== token) return false;
+        const msg = mp3Err instanceof Error ? mp3Err.message : '';
+        // If browser blocked autoplay, surface prompt instead of silently dropping
+        if (msg.includes('บล็อกการเล่นเสียงอัตโนมัติ')) {
+          throw mp3Err;
+        }
+        // Final safety net: fall back to Web Speech API if MP3 stream is unreachable (e.g. offline)
+        if (isDeviceSpeechSupported()) {
+          onChunkStarted?.();
+          return speakWithDeviceVoice({
+            text,
+            lang,
+            voiceTone: voice,
+            shouldContinue: () => playbackTokenRef.current === token,
+            onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
+          });
+        }
+        throw mp3Err;
+      }
+    },
+    [playSingleClip, voice]
+  );
+
   const handleWordPronounce = useCallback(
     async (word: VocabularyItem, forcedLang?: 'th' | 'en' | 'bilingual') => {
+      unlockHtmlAudioElement(sharedAudioRef.current);
       unlockDeviceSpeech();
       stopNarration();
       const token = playbackTokenRef.current;
@@ -307,13 +379,7 @@ export function StoryReader({
         }
 
         if (voiceEngine === 'device' || getGeminiTtsCooldownRemainingMs() > 0) {
-          await speakWithDeviceVoice({
-            text: spokenText,
-            lang,
-            voiceTone: voice,
-            shouldContinue: () => playbackTokenRef.current === token,
-            onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
-          });
+          await playMp3BackupNarration(spokenText, lang, token);
           if (playbackTokenRef.current !== token) return;
           setActiveWordId(null);
           return;
@@ -330,45 +396,104 @@ export function StoryReader({
         if (err instanceof QuotaExhaustedError) {
           markGeminiTtsCooldown();
         }
-        if (isDeviceSpeechSupported()) {
-          const reason =
-            err instanceof Error && err.message
-              ? err.message
-              : 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
-          setNarrationNotice(
-            `${reason} — ระบบสลับเป็นเสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติเพื่อให้ฟังต่อได้ทันที`
-          );
-          setVoiceEngine('device');
-          setPreferredVoiceEngine('device');
-          try {
-            await speakWithDeviceVoice({
-              text: spokenText,
-              lang,
-              voiceTone: voice,
-              shouldContinue: () => playbackTokenRef.current === token,
-              onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
-            });
-            if (playbackTokenRef.current === token) {
-              setActiveWordId(null);
-            }
-            return;
-          } catch (fallbackErr) {
-            setActiveWordId(null);
-            setNarrationError(
-              fallbackErr instanceof Error ? fallbackErr.message : 'ไม่สามารถออกเสียงคำศัพท์ได้'
-            );
-            return;
-          }
+        const reason =
+          err instanceof Error && err.message ? err.message : 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
+        if (reason.includes('บล็อกการเล่นเสียงอัตโนมัติ')) {
+          setActiveWordId(null);
+          setNarrationError(reason);
+          return;
         }
-        setActiveWordId(null);
-        setNarrationError(err instanceof Error ? err.message : 'ไม่สามารถออกเสียงคำศัพท์ได้');
+        setNarrationNotice(
+          `${reason} — ระบบสลับเป็นเสียงพากย์ MP3 สำรองให้อัตโนมัติเพื่อให้ฟังต่อได้ทุกเครื่องค่ะ`
+        );
+        setVoiceEngine('device');
+        setPreferredVoiceEngine('device');
+        try {
+          await playMp3BackupNarration(spokenText, lang, token);
+          if (playbackTokenRef.current === token) {
+            setActiveWordId(null);
+          }
+          return;
+        } catch (fallbackErr) {
+          setActiveWordId(null);
+          setNarrationError(
+            fallbackErr instanceof Error ? fallbackErr.message : 'ไม่สามารถออกเสียงคำศัพท์ได้'
+          );
+          return;
+        }
       }
     },
-    [fetchClipDataUrl, languageMode, playSingleClip, stopNarration, voice, voiceEngine]
+    [
+      fetchClipDataUrl,
+      languageMode,
+      playMp3BackupNarration,
+      playSingleClip,
+      stopNarration,
+      voice,
+      voiceEngine,
+    ]
   );
+
+  const handleTestAudio = useCallback(async () => {
+    unlockHtmlAudioElement(sharedAudioRef.current);
+    unlockDeviceSpeech();
+    stopNarration();
+    const token = playbackTokenRef.current;
+    setNarrationError(null);
+    setMissingThaiDeviceVoice(false);
+    setNarrationStatus('loading');
+
+    const testLang: 'th' | 'en' = languageMode === 'en' ? 'en' : 'th';
+    const testText =
+      testLang === 'en'
+        ? 'Hello, bedtime story audio is ready.'
+        : 'สวัสดีค่ะ พร้อมเล่านิทานกล่อมนอนแล้วค่ะ';
+
+    try {
+      if (voiceEngine === 'gemini' && getGeminiTtsCooldownRemainingMs() === 0) {
+        try {
+          const dataUrl = await fetchClipDataUrl(testText, testLang, voice);
+          if (playbackTokenRef.current !== token) return;
+          setNarrationStatus('playing');
+          await playSingleClip(dataUrl, token);
+          if (playbackTokenRef.current === token) {
+            setNarrationStatus('idle');
+            setNarrationNotice('ทดสอบเสียงเรียบร้อยแล้วค่ะ กดฟังนิทานต่อเนื่องทั้งเรื่องได้เลย');
+          }
+          return;
+        } catch (err) {
+          if (playbackTokenRef.current !== token) return;
+          if (err instanceof QuotaExhaustedError) {
+            markGeminiTtsCooldown();
+          }
+          setVoiceEngine('device');
+          setPreferredVoiceEngine('device');
+        }
+      }
+
+      const ok = await playMp3BackupNarration(testText, testLang, token, () => {
+        if (playbackTokenRef.current === token) {
+          setNarrationStatus('playing');
+        }
+      });
+      if (playbackTokenRef.current === token) {
+        setNarrationStatus('idle');
+        if (ok) {
+          setNarrationNotice(
+            'ทดสอบเสียง MP3 สำรองเรียบร้อยแล้วค่ะ สามารถกดฟังนิทานต่อเนื่องจนจบเรื่องได้เลย'
+          );
+        }
+      }
+    } catch (err) {
+      if (playbackTokenRef.current !== token) return;
+      setNarrationStatus('idle');
+      setNarrationError(err instanceof Error ? err.message : 'ไม่สามารถทดสอบเสียงได้');
+    }
+  }, [fetchClipDataUrl, languageMode, playMp3BackupNarration, playSingleClip, stopNarration, voice, voiceEngine]);
 
   const startNarrationForIndex = useCallback(
     async (targetIndex: number) => {
+      unlockHtmlAudioElement(sharedAudioRef.current);
       unlockDeviceSpeech();
       stopNarration();
       const token = playbackTokenRef.current;
@@ -448,21 +573,23 @@ export function StoryReader({
               continue;
             } catch (cachePlayErr) {
               if (playbackTokenRef.current !== token) return;
-              if (isDeviceSpeechSupported()) {
-                const completedFallback = await speakWithDeviceVoice({
-                  text: item.text,
-                  lang: item.lang,
-                  voiceTone: voice,
-                  shouldContinue: () => playbackTokenRef.current === token,
-                  onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
-                });
-                if (!completedFallback || playbackTokenRef.current !== token) return;
-                if (i < sequence.length - 1) {
-                  await new Promise((r) => window.setTimeout(r, 550));
-                }
-                continue;
+              const cacheErrMsg = cachePlayErr instanceof Error ? cachePlayErr.message : '';
+              if (cacheErrMsg.includes('บล็อกการเล่นเสียงอัตโนมัติ')) {
+                throw cachePlayErr;
               }
-              throw cachePlayErr;
+              const completedFallback = await playMp3BackupNarration(
+                item.text,
+                item.lang,
+                token,
+                () => {
+                  if (playbackTokenRef.current === token) setNarrationStatus('playing');
+                }
+              );
+              if (!completedFallback || playbackTokenRef.current !== token) return;
+              if (i < sequence.length - 1) {
+                await new Promise((r) => window.setTimeout(r, 550));
+              }
+              continue;
             }
           }
 
@@ -477,42 +604,34 @@ export function StoryReader({
               if (!completed || playbackTokenRef.current !== token) return;
             } catch (err) {
               if (playbackTokenRef.current !== token) return;
+              const errMsg = err instanceof Error ? err.message : '';
+              if (errMsg.includes('บล็อกการเล่นเสียงอัตโนมัติ')) {
+                throw err;
+              }
               if (err instanceof QuotaExhaustedError) {
                 markGeminiTtsCooldown();
               }
-              if (isDeviceSpeechSupported()) {
-                const reason =
-                  err instanceof Error && err.message
-                    ? err.message
-                    : 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
-                setNarrationNotice(
-                  `${reason} — ระบบสลับเป็นเสียงอ่านจากเบราว์เซอร์ให้อัตโนมัติเพื่อให้ฟังนิทานต่อได้ทันที`
-                );
-                setVoiceEngine('device');
-                setPreferredVoiceEngine('device');
-                activeEngine = 'device';
+              const reason = errMsg || 'เสียงพากย์ AI ไม่พร้อมใช้งานชั่วคราว';
+              setNarrationNotice(
+                `${reason} — ระบบสลับเป็นเสียงพากย์ MP3 สำรองให้อัตโนมัติเพื่อให้ฟังนิทานต่อได้ทุกเครื่องค่ะ`
+              );
+              setVoiceEngine('device');
+              setPreferredVoiceEngine('device');
+              activeEngine = 'device';
 
-                setNarrationStatus('playing');
-                const completedFallback = await speakWithDeviceVoice({
-                  text: item.text,
-                  lang: item.lang,
-                  voiceTone: voice,
-                  shouldContinue: () => playbackTokenRef.current === token,
-                  onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
-                });
-                if (!completedFallback || playbackTokenRef.current !== token) return;
-              } else {
-                throw err;
-              }
+              const completedFallback = await playMp3BackupNarration(
+                item.text,
+                item.lang,
+                token,
+                () => {
+                  if (playbackTokenRef.current === token) setNarrationStatus('playing');
+                }
+              );
+              if (!completedFallback || playbackTokenRef.current !== token) return;
             }
           } else {
-            setNarrationStatus('playing');
-            const completed = await speakWithDeviceVoice({
-              text: item.text,
-              lang: item.lang,
-              voiceTone: voice,
-              shouldContinue: () => playbackTokenRef.current === token,
-              onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
+            const completed = await playMp3BackupNarration(item.text, item.lang, token, () => {
+              if (playbackTokenRef.current === token) setNarrationStatus('playing');
             });
             if (!completed || playbackTokenRef.current !== token) return;
           }
@@ -559,6 +678,7 @@ export function StoryReader({
       languageMode,
       loopStory,
       pages,
+      playMp3BackupNarration,
       playSingleClip,
       stopNarration,
       story.moralEn,
@@ -646,6 +766,7 @@ export function StoryReader({
 
   return (
     <section aria-label="หน้าอ่านนิทาน" className="mx-auto max-w-6xl px-4 pb-28 pt-6 sm:px-6 sm:pt-8">
+      <audio ref={sharedAudioRef} playsInline preload="auto" className="sr-only" aria-hidden="true" />
       {/* Reader Control Strip */}
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-[#F4EFE6]/10 pb-4">
         <button
@@ -893,6 +1014,15 @@ export function StoryReader({
                         <span>เปิดอ่านหน้า 1</span>
                       </button>
 
+                      <button
+                        type="button"
+                        onClick={() => void handleTestAudio()}
+                        className="flex min-h-[46px] items-center gap-2 rounded-xl border border-[#F4EFE6]/15 bg-[#0E111B]/75 px-4 py-2.5 text-sm font-medium text-[#F4EFE6] transition-colors hover:border-[#E8B86D]/50 whitespace-nowrap shrink-0"
+                      >
+                        <Volume2 className="h-4 w-4 text-[#E8B86D]" />
+                        <span>ทดสอบเสียง</span>
+                      </button>
+
                       {storyVocabCount >= 2 && (
                         <button
                           type="button"
@@ -1065,6 +1195,15 @@ export function StoryReader({
                   <Repeat className="h-3.5 w-3.5 text-[#E8B86D]" />
                   <span>อ่านซ้ำตั้งแต่หน้าแรก</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleTestAudio()}
+                  className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#F4EFE6]/12 bg-[#0E111B]/70 px-3.5 py-2 text-xs text-[#F4EFE6] transition-colors hover:border-[#E8B86D]/50 whitespace-nowrap shrink-0"
+                >
+                  <Volume2 className="h-3.5 w-3.5 text-[#E8B86D]" />
+                  <span>ทดสอบเสียง</span>
+                </button>
               </div>
 
               {/* Voice, Bilingual Audio & Auto/Loop Toggles */}
@@ -1076,6 +1215,7 @@ export function StoryReader({
                       stopNarration();
                       setNarrationNotice(null);
                       setNarrationError(null);
+                      setMissingThaiDeviceVoice(false);
                       setPreferredVoiceEngine('gemini');
                       setVoiceEngine('gemini');
                     }}
@@ -1090,9 +1230,11 @@ export function StoryReader({
                   <button
                     type="button"
                     onClick={() => {
+                      unlockHtmlAudioElement(sharedAudioRef.current);
                       stopNarration();
                       setNarrationNotice(null);
                       setNarrationError(null);
+                      setMissingThaiDeviceVoice(false);
                       setPreferredVoiceEngine('device');
                       setVoiceEngine('device');
                     }}
@@ -1102,7 +1244,7 @@ export function StoryReader({
                         : 'text-[#B6B0A4] hover:text-[#F4EFE6]'
                     }`}
                   >
-                    เสียงอุปกรณ์
+                    เสียงสำรอง (MP3)
                   </button>
                 </div>
 

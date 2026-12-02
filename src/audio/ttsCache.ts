@@ -1,16 +1,20 @@
 const DB_NAME = 'dara-storylight-tts-cache';
 const STORE_NAME = 'clips';
 const DB_VERSION = 1;
-const MAX_LOCAL_CLIPS = 250;
+const MAX_LOCAL_CLIPS = 320;
 const COOLDOWN_STORAGE_KEY = 'dara_gemini_tts_cooldown_until';
 const ENGINE_STORAGE_KEY = 'dara_preferred_voice_engine';
 const DEFAULT_COOLDOWN_MS = 15 * 60 * 1000;
+const SILENT_WAV_DATA_URL =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 const memoryAudioCache = new Map<string, string>();
+const inFlightMp3Requests = new Map<string, Promise<string>>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let activeUtterance: SpeechSynthesisUtterance | null = null;
 let speechSessionId = 0;
 let hasUnlockedSpeech = false;
+let hasUnlockedAudioElement = false;
 
 export function buildTtsCacheKey(
   voice: 'Kore' | 'Charon',
@@ -18,6 +22,39 @@ export function buildTtsCacheKey(
   text: string
 ): string {
   return `${voice}:${lang}:${text.trim()}`;
+}
+
+export function buildMp3CacheKey(lang: 'th' | 'en', text: string): string {
+  return `mp3:${lang}:${text.trim()}`;
+}
+
+export function unlockHtmlAudioElement(audio: HTMLAudioElement | null): void {
+  if (!audio || hasUnlockedAudioElement) return;
+  hasUnlockedAudioElement = true;
+  try {
+    audio.muted = true;
+    audio.src = SILENT_WAV_DATA_URL;
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      void playPromise
+        .then(() => {
+          if (audio.src === SILENT_WAV_DATA_URL) {
+            audio.pause();
+            audio.currentTime = 0;
+            audio.muted = false;
+          }
+        })
+        .catch(() => {
+          audio.muted = false;
+          hasUnlockedAudioElement = false;
+        });
+    } else {
+      audio.muted = false;
+    }
+  } catch {
+    audio.muted = false;
+    hasUnlockedAudioElement = false;
+  }
 }
 
 export function getGeminiTtsCooldownRemainingMs(): number {
@@ -168,6 +205,75 @@ export async function setCachedTtsAudio(key: string, dataUrl: string): Promise<v
   } catch {
     // Ignore storage quota errors cleanly
   }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Invalid audio blob'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read audio blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function fetchFallbackMp3DataUrl(text: string, lang: 'th' | 'en'): Promise<string> {
+  const cleanText = text.trim().slice(0, 150);
+  if (!cleanText) {
+    throw new Error('ไม่พบข้อความสำหรับสร้างเสียง');
+  }
+
+  const cacheKey = buildMp3CacheKey(lang, cleanText);
+  const cached = await getCachedTtsAudio(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const existingPromise = inFlightMp3Requests.get(cacheKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const promise = (async () => {
+    try {
+      const proxyUrl = `/api/stories/tts-mp3?tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(cleanText)}`;
+      const response = await fetch(proxyUrl);
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+      if (response.ok && (contentType.includes('audio') || contentType.includes('mpeg'))) {
+        const blob = await response.blob();
+        if (blob.size > 0) {
+          const dataUrl = await blobToDataUrl(blob);
+          void setCachedTtsAudio(cacheKey, dataUrl);
+          return dataUrl;
+        }
+      }
+    } catch {
+      // Fallback to direct Google Translate TTS MP3 URL if proxy is unavailable
+    }
+
+    return `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+      lang
+    )}&q=${encodeURIComponent(cleanText)}`;
+  })().finally(() => {
+    inFlightMp3Requests.delete(cacheKey);
+  });
+
+  inFlightMp3Requests.set(cacheKey, promise);
+  return promise;
+}
+
+export function prefetchFallbackMp3(text: string, lang: 'th' | 'en'): void {
+  const cleanText = text.trim().slice(0, 150);
+  if (!cleanText) return;
+  void fetchFallbackMp3DataUrl(cleanText, lang).catch(() => {
+    // Best-effort background warm-up
+  });
 }
 
 export function isDeviceSpeechSupported(): boolean {
@@ -436,7 +542,32 @@ function splitLongSegment(text: string, maxChars = 140): string[] {
   return out;
 }
 
-function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
+export function splitSpeechSegments(
+  text: string,
+  lang: 'th' | 'en' | 'bilingual'
+): Array<{ text: string; lang: 'th' | 'en' }> {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+
+  if (lang === 'bilingual') {
+    const parts = trimmed
+      .split(/\s*\.\.\.\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      return [
+        { text: parts[0], lang: 'th' },
+        { text: parts.slice(1).join(' '), lang: 'en' },
+      ];
+    }
+    const hasThai = /[\u0E00-\u0E7F]/.test(trimmed);
+    return [{ text: trimmed, lang: hasThai ? 'th' : 'en' }];
+  }
+
+  return [{ text: trimmed, lang }];
+}
+
+export function splitIntoShortTtsChunks(text: string, maxChars = 145): string[] {
   const cleaned = text.replace(/\s*\.\.\.\s*/g, '. ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
 
@@ -450,7 +581,7 @@ function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
     pieces.push(...splitLongSegment(unit, maxChars));
   }
 
-  // Group 1-2 short sentences cleanly while staying strictly within 150 chars
+  // Group 1-2 short sentences cleanly while staying strictly within maxChars (<= 150 chars)
   const chunks: string[] = [];
   let buffer = '';
   for (const piece of pieces) {
@@ -465,6 +596,10 @@ function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
   if (buffer) chunks.push(buffer);
 
   return chunks.length > 0 ? chunks : [cleaned.slice(0, maxChars)];
+}
+
+function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
+  return splitIntoShortTtsChunks(text, maxChars);
 }
 
 function speakChunk(

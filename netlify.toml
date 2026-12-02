@@ -14,6 +14,11 @@
   status = 200
 
 [[redirects]]
+  from = "/api/stories/tts-mp3"
+  to = "/.netlify/functions/stories-tts-mp3"
+  status = 200
+
+[[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
