@@ -276,35 +276,97 @@ function pickVoice(
   return candidates[0];
 }
 
-function splitIntoBedtimeChunks(text: string): string[] {
-  const cleaned = text.replace(/\s*\.\.\.\s*/g, '. ').trim();
+function splitLongSegment(text: string, maxChars = 140): string[] {
+  if (text.length <= maxChars) return [text];
+
+  const spaceTokens = text.split(/\s+/).filter(Boolean);
+  const refinedTokens: string[] = [];
+
+  for (const token of spaceTokens) {
+    if (token.length <= maxChars) {
+      refinedTokens.push(token);
+      continue;
+    }
+
+    // Handle Thai/CJK passages with few or no spaces without cutting mid-word
+    const IntlWithSegmenter = Intl as typeof Intl & {
+      Segmenter?: new (
+        locale: string,
+        options: { granularity: 'word' | 'grapheme' | 'sentence' }
+      ) => { segment: (input: string) => Iterable<{ segment: string }> };
+    };
+
+    if (typeof IntlWithSegmenter.Segmenter === 'function') {
+      const segmenter = new IntlWithSegmenter.Segmenter('th', { granularity: 'word' });
+      let current = '';
+      for (const { segment } of segmenter.segment(token)) {
+        if (segment.length > maxChars) {
+          if (current) {
+            refinedTokens.push(current);
+            current = '';
+          }
+          for (let i = 0; i < segment.length; i += maxChars) {
+            refinedTokens.push(segment.slice(i, i + maxChars));
+          }
+        } else if ((current + segment).length > maxChars && current) {
+          refinedTokens.push(current);
+          current = segment;
+        } else {
+          current += segment;
+        }
+      }
+      if (current) refinedTokens.push(current);
+    } else {
+      for (let i = 0; i < token.length; i += maxChars) {
+        refinedTokens.push(token.slice(i, i + maxChars));
+      }
+    }
+  }
+
+  const out: string[] = [];
+  let current = '';
+  for (const token of refinedTokens) {
+    const candidate = current ? `${current} ${token}` : token;
+    if (candidate.length > maxChars && current) {
+      out.push(current.trim());
+      current = token;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.trim()) out.push(current.trim());
+  return out;
+}
+
+function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
+  const cleaned = text.replace(/\s*\.\.\.\s*/g, '. ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
 
-  const rawSegments = cleaned
+  const sentenceUnits = cleaned
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const chunks: string[] = [];
-  for (const seg of rawSegments) {
-    if (seg.length <= 150) {
-      chunks.push(seg);
-      continue;
-    }
-    const words = seg.split(/\s+/);
-    let current = '';
-    for (const word of words) {
-      if ((current + ' ' + word).trim().length > 140 && current) {
-        chunks.push(current.trim());
-        current = word;
-      } else {
-        current = current ? `${current} ${word}` : word;
-      }
-    }
-    if (current.trim()) chunks.push(current.trim());
+  const pieces: string[] = [];
+  for (const unit of sentenceUnits) {
+    pieces.push(...splitLongSegment(unit, maxChars));
   }
 
-  return chunks.length > 0 ? chunks : [cleaned];
+  // Group 1-2 short sentences cleanly while staying strictly within 150 chars
+  const chunks: string[] = [];
+  let buffer = '';
+  for (const piece of pieces) {
+    const combined = buffer ? `${buffer} ${piece}` : piece;
+    if (buffer && combined.length > maxChars) {
+      chunks.push(buffer);
+      buffer = piece;
+    } else {
+      buffer = combined;
+    }
+  }
+  if (buffer) chunks.push(buffer);
+
+  return chunks.length > 0 ? chunks : [cleaned.slice(0, maxChars)];
 }
 
 function speakChunk(
@@ -338,7 +400,7 @@ function speakChunk(
 
     let finished = false;
     let sawSpeaking = false;
-    const maxDurationMs = Math.max(7000, chunk.length * 220);
+    const maxDurationMs = Math.max(8000, chunk.length * 260);
     const startedAt = Date.now();
 
     const cleanup = () => {
@@ -377,8 +439,8 @@ function speakChunk(
       const elapsed = Date.now() - startedAt;
       // Guard against browser speechSynthesis engines where onend misses or speak() finishes/drops silently
       if (
-        (sawSpeaking && !synth.speaking && !synth.pending && elapsed > 450) ||
-        (!sawSpeaking && !synth.speaking && !synth.pending && elapsed > 1800) ||
+        (sawSpeaking && !synth.speaking && !synth.pending && !synth.paused && elapsed > 450) ||
+        (!sawSpeaking && !synth.speaking && !synth.pending && !synth.paused && elapsed > 3500) ||
         elapsed > maxDurationMs
       ) {
         cleanup();
@@ -479,28 +541,52 @@ export async function speakWithDeviceVoice(options: {
     segments.push({ text: options.text, lang: options.lang });
   }
 
-  for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
-    const seg = segments[sIdx];
-    const voiceObj = pickVoice(voices, seg.lang, options.voiceTone);
-    const chunks = splitIntoBedtimeChunks(seg.text);
+  // Chrome SpeechSynthesis keep-alive: pause + resume every 10s while speaking so long playback never stalls
+  const keepAliveTimer = window.setInterval(() => {
+    if (speechSessionId !== sessionId || !options.shouldContinue()) {
+      window.clearInterval(keepAliveTimer);
+      return;
+    }
+    const synth = window.speechSynthesis;
+    if (synth.speaking) {
+      try {
+        synth.pause();
+        synth.resume();
+      } catch {
+        // Ignore keep-alive error
+      }
+    }
+  }, 10000);
 
-    for (const chunk of chunks) {
-      if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
-      const ok = await speakChunk(
-        chunk,
-        seg.lang,
-        voiceObj,
-        options.voiceTone,
-        sessionId,
-        options.shouldContinue
-      );
-      if (!ok) return false;
+  try {
+    for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
+      const seg = segments[sIdx];
+      const voiceObj = pickVoice(voices, seg.lang, options.voiceTone);
+      const chunks = splitIntoBedtimeChunks(seg.text, 140);
+
+      for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+        if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
+        const ok = await speakChunk(
+          chunks[cIdx],
+          seg.lang,
+          voiceObj,
+          options.voiceTone,
+          sessionId,
+          options.shouldContinue
+        );
+        if (!ok) return false;
+        if (cIdx < chunks.length - 1 && speechSessionId === sessionId && options.shouldContinue()) {
+          await new Promise((r) => window.setTimeout(r, 70));
+        }
+      }
+
+      if (sIdx < segments.length - 1 && speechSessionId === sessionId && options.shouldContinue()) {
+        await new Promise((r) => window.setTimeout(r, 280));
+      }
     }
 
-    if (sIdx < segments.length - 1 && speechSessionId === sessionId && options.shouldContinue()) {
-      await new Promise((r) => window.setTimeout(r, 280));
-    }
+    return speechSessionId === sessionId && options.shouldContinue();
+  } finally {
+    window.clearInterval(keepAliveTimer);
   }
-
-  return speechSessionId === sessionId && options.shouldContinue();
 }
