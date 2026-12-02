@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Loader2, X } from 'lucide-react';
 import type { BedtimeStory, StoryCharacter, StoryTheme } from '../types/story';
+import { generateStoryRequest } from '../services/storyApi';
 
 interface CreateStoryModalProps {
   isOpen: boolean;
@@ -53,25 +54,15 @@ export function CreateStoryModal({ isOpen, onClose, onStoryCreated }: CreateStor
     setIsGenerating(true);
 
     try {
-      const response = await fetch('/api/stories/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          childName: childName.trim(),
-          character,
-          theme,
-          pageCount,
-          customNote: customNote.trim(),
-        }),
+      const story = await generateStoryRequest({
+        childName: childName.trim(),
+        character,
+        theme,
+        pageCount,
+        customNote: customNote.trim(),
       });
 
-      const payload = (await response.json()) as { story?: BedtimeStory; error?: string };
-
-      if (!response.ok || !payload.story) {
-        throw new Error(payload.error || 'เกิดข้อผิดพลาดในการสร้างนิทาน กรุณาลองใหม่อีกครั้ง');
-      }
-
-      onStoryCreated(payload.story);
+      onStoryCreated(story);
       setChildName('');
       setCustomNote('');
     } catch (err) {

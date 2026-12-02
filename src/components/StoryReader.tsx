@@ -23,6 +23,11 @@ import {
 } from '../audio/ttsCache';
 import { StoryIllustration } from './StoryIllustration';
 import { VocabularyGame, extractStoryVocabulary } from './VocabularyGame';
+import {
+  MissingStaticApiKeyError,
+  QuotaExhaustedError,
+  narrateTextRequest,
+} from '../services/storyApi';
 
 interface StoryReaderProps {
   story: BedtimeStory;
@@ -37,13 +42,6 @@ type NarratorVoice = 'Kore' | 'Charon';
 type VoiceEngine = 'gemini' | 'device';
 type BilingualAudioChoice = 'th' | 'en' | 'both';
 type NarrationStatus = 'idle' | 'loading' | 'playing';
-
-class QuotaExhaustedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'QuotaExhaustedError';
-  }
-}
 
 const LANGUAGE_TABS: Array<{ id: ReadingLanguageMode; label: string }> = [
   { id: 'bilingual', label: '2 ภาษา' },
@@ -202,33 +200,11 @@ export function StoryReader({
         return persisted;
       }
 
-      const response = await fetch('/api/stories/narrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text,
-          language: lang,
-          voice: selectedVoice,
-        }),
+      const payload = await narrateTextRequest({
+        text,
+        language: lang,
+        voice: selectedVoice,
       });
-
-      const payload = (await response.json()) as {
-        audioBase64?: string;
-        mimeType?: string;
-        code?: string;
-        error?: string;
-      };
-
-      if (response.status === 429 || payload.code === 'QUOTA_EXHAUSTED') {
-        throw new QuotaExhaustedError(
-          payload.error ||
-            'โควตาเสียงพากย์ AI ฟรี (10 ครั้ง/วัน) เต็มแล้ว สามารถเพิ่มโควตาได้ใน Settings > Secrets'
-        );
-      }
-
-      if (!response.ok || !payload.audioBase64) {
-        throw new Error(payload.error || 'ไม่สามารถสร้างเสียงพากย์ได้ในขณะนี้');
-      }
 
       const dataUrl = `data:${payload.mimeType || 'audio/wav'};base64,${payload.audioBase64}`;
       audioCacheRef.current.set(cacheKey, dataUrl);
@@ -307,7 +283,10 @@ export function StoryReader({
         setActiveWordId(null);
       } catch (err) {
         if (playbackTokenRef.current !== token) return;
-        if (err instanceof QuotaExhaustedError && isDeviceSpeechSupported()) {
+        if (
+          (err instanceof QuotaExhaustedError || err instanceof MissingStaticApiKeyError) &&
+          isDeviceSpeechSupported()
+        ) {
           setNarrationNotice(
             `${err.message} — ระบบสลับเป็นเสียงอ่านจากอุปกรณ์ให้ชั่วคราวเพื่อให้ฟังต่อได้ทันที`
           );
@@ -413,7 +392,10 @@ export function StoryReader({
               if (!completed || playbackTokenRef.current !== token) return;
             } catch (err) {
               if (playbackTokenRef.current !== token) return;
-              if (err instanceof QuotaExhaustedError && isDeviceSpeechSupported()) {
+              if (
+                (err instanceof QuotaExhaustedError || err instanceof MissingStaticApiKeyError) &&
+                isDeviceSpeechSupported()
+              ) {
                 setNarrationNotice(
                   `${err.message} — ระบบสลับเป็นเสียงอ่านจากอุปกรณ์ให้ชั่วคราวเพื่อให้ฟังนิทานต่อได้ทันที`
                 );
