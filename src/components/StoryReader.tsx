@@ -16,6 +16,7 @@ import {
 import type { BedtimeStory, ReadingLanguageMode, VocabularyItem } from '../types/story';
 import {
   buildTtsCacheKey,
+  checkThaiDeviceVoiceSupport,
   getCachedTtsAudio,
   getGeminiTtsCooldownRemainingMs,
   getPreferredVoiceEngine,
@@ -146,6 +147,7 @@ export function StoryReader({
   const [narrationStatus, setNarrationStatus] = useState<NarrationStatus>('idle');
   const [activeWordId, setActiveWordId] = useState<string | null>(null);
   const [narrationNotice, setNarrationNotice] = useState<string | null>(null);
+  const [missingThaiDeviceVoice, setMissingThaiDeviceVoice] = useState(false);
   const [narrationError, setNarrationError] = useState<string | null>(null);
 
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
@@ -172,7 +174,26 @@ export function StoryReader({
   }, []);
 
   useEffect(() => {
+    let active = true;
     warmUpDeviceSpeechVoices();
+
+    const syncThaiVoiceAvailability = () => {
+      void checkThaiDeviceVoiceSupport().then((res) => {
+        if (!active) return;
+        setMissingThaiDeviceVoice(res.supported && !res.hasThaiVoice);
+      });
+    };
+
+    syncThaiVoiceAvailability();
+    if (isDeviceSpeechSupported()) {
+      window.speechSynthesis.addEventListener?.('voiceschanged', syncThaiVoiceAvailability);
+    }
+    return () => {
+      active = false;
+      if (isDeviceSpeechSupported()) {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', syncThaiVoiceAvailability);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -291,6 +312,7 @@ export function StoryReader({
             lang,
             voiceTone: voice,
             shouldContinue: () => playbackTokenRef.current === token,
+            onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
           });
           if (playbackTokenRef.current !== token) return;
           setActiveWordId(null);
@@ -324,6 +346,7 @@ export function StoryReader({
               lang,
               voiceTone: voice,
               shouldContinue: () => playbackTokenRef.current === token,
+              onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
             });
             if (playbackTokenRef.current === token) {
               setActiveWordId(null);
@@ -431,6 +454,7 @@ export function StoryReader({
                   lang: item.lang,
                   voiceTone: voice,
                   shouldContinue: () => playbackTokenRef.current === token,
+                  onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
                 });
                 if (!completedFallback || playbackTokenRef.current !== token) return;
                 if (i < sequence.length - 1) {
@@ -474,6 +498,7 @@ export function StoryReader({
                   lang: item.lang,
                   voiceTone: voice,
                   shouldContinue: () => playbackTokenRef.current === token,
+                  onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
                 });
                 if (!completedFallback || playbackTokenRef.current !== token) return;
               } else {
@@ -487,6 +512,7 @@ export function StoryReader({
               lang: item.lang,
               voiceTone: voice,
               shouldContinue: () => playbackTokenRef.current === token,
+              onThaiVoiceStatus: (hasThai) => setMissingThaiDeviceVoice(!hasThai),
             });
             if (!completed || playbackTokenRef.current !== token) return;
           }
@@ -605,6 +631,11 @@ export function StoryReader({
   const isNarrating = narrationStatus !== 'idle';
   const pageVocab = currentPage?.vocabulary ?? [];
   const storyVocabCount = extractStoryVocabulary(story).length;
+  const missingThaiVoiceNotice =
+    missingThaiDeviceVoice && (voiceEngine === 'device' || Boolean(narrationNotice)) && languageMode !== 'en'
+      ? 'อุปกรณ์หรือเบราว์เซอร์นี้ยังไม่มีเสียงอ่านภาษาไทยรองรับ ระบบจึงใช้เสียงเริ่มต้นของเครื่องแทน — แนะนำให้เปิดผ่าน Google Chrome เพื่อฟังเสียงภาษาไทยชัดเจนค่ะ'
+      : null;
+  const combinedGameNotice = [narrationNotice, missingThaiVoiceNotice].filter(Boolean).join(' • ') || null;
   const sceneCaption = currentPage
     ? languageMode === 'en'
       ? currentPage.sceneLabelEn
@@ -735,7 +766,7 @@ export function StoryReader({
           story={story}
           languageMode={languageMode}
           activeWordId={activeWordId}
-          narrationNotice={narrationNotice}
+          narrationNotice={combinedGameNotice}
           onSpeakWord={handleWordPronounce}
           onStopSpeech={stopNarration}
           onBackToStory={() => {
@@ -1156,6 +1187,15 @@ export function StoryReader({
                   className="rounded-xl border border-[#E8B86D]/30 bg-[#E8B86D]/10 px-3 py-2 text-xs leading-relaxed text-[#F7E3BA]"
                 >
                   {narrationNotice}
+                </p>
+              )}
+
+              {missingThaiVoiceNotice && (
+                <p
+                  role="status"
+                  className="rounded-xl border border-[#F4EFE6]/18 bg-[#0E111B]/80 px-3 py-2 text-xs leading-relaxed text-[#D8D1C5]"
+                >
+                  {missingThaiVoiceNotice}
                 </p>
               )}
 

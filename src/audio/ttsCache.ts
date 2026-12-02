@@ -235,45 +235,143 @@ async function getAvailableVoices(): Promise<SpeechSynthesisVoice[]> {
     const finish = () => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timeoutId);
       window.speechSynthesis.removeEventListener?.('voiceschanged', onVoicesChanged);
       resolve(window.speechSynthesis.getVoices());
     };
-    const onVoicesChanged = () => finish();
+    const onVoicesChanged = () => {
+      if (window.speechSynthesis.getVoices().length > 0) {
+        finish();
+      }
+    };
     window.speechSynthesis.addEventListener?.('voiceschanged', onVoicesChanged);
-    window.setTimeout(finish, 220);
+    const timeoutId = window.setTimeout(finish, 1200);
   });
+}
+
+function isThaiVoice(voice: SpeechSynthesisVoice): boolean {
+  const normLang = voice.lang.toLowerCase().replace(/_/g, '-');
+  if (normLang === 'th-th' || normLang === 'th' || normLang.startsWith('th-')) {
+    return true;
+  }
+  const lowerName = voice.name.toLowerCase();
+  return lowerName.includes('thai') || voice.name.includes('ไทย');
+}
+
+export async function checkThaiDeviceVoiceSupport(): Promise<{
+  supported: boolean;
+  hasThaiVoice: boolean;
+}> {
+  if (!isDeviceSpeechSupported()) {
+    return { supported: false, hasThaiVoice: false };
+  }
+  const voices = await getAvailableVoices();
+  return {
+    supported: true,
+    hasThaiVoice: voices.some(isThaiVoice),
+  };
+}
+
+interface PickedVoiceResult {
+  voice: SpeechSynthesisVoice | undefined;
+  utteranceLang: string;
+  defaultFallbackVoice: SpeechSynthesisVoice | undefined;
+  isThaiMissing: boolean;
 }
 
 function pickVoice(
   voices: SpeechSynthesisVoice[],
   lang: 'th' | 'en',
   voiceTone: 'Kore' | 'Charon'
-): SpeechSynthesisVoice | undefined {
-  const prefix = lang === 'th' ? 'th' : 'en';
-  const candidates = voices.filter((v) => v.lang.toLowerCase().startsWith(prefix));
-  if (candidates.length === 0) return undefined;
+): PickedVoiceResult {
+  const defaultFallbackVoice = voices.find((v) => v.default) ?? voices[0];
 
   if (lang === 'en') {
+    const candidates = voices.filter((v) => v.lang.toLowerCase().replace(/_/g, '-').startsWith('en'));
+    if (candidates.length === 0) {
+      return {
+        voice: defaultFallbackVoice,
+        utteranceLang: defaultFallbackVoice?.lang || 'en-US',
+        defaultFallbackVoice,
+        isThaiMissing: false,
+      };
+    }
+
+    const localCandidates = candidates.filter((v) => v.localService);
+    const pools = localCandidates.length > 0 ? [localCandidates, candidates] : [candidates];
     const preferredNames =
       voiceTone === 'Charon'
-        ? ['Daniel', 'Arthur', 'Aaron', 'Google UK English Male', 'Alex']
-        : ['Samantha', 'Karen', 'Google US English', 'Aria', 'Jenny', 'Victoria'];
-    for (const name of preferredNames) {
-      const match = candidates.find((v) => v.name.includes(name));
-      if (match) return match;
+        ? ['Daniel', 'Arthur', 'Aaron', 'Alex', 'Guy', 'Google UK English Male']
+        : ['Samantha', 'Karen', 'Aria', 'Jenny', 'Victoria', 'Google US English'];
+
+    for (const pool of pools) {
+      for (const name of preferredNames) {
+        const match = pool.find((v) => v.name.includes(name));
+        if (match) {
+          return {
+            voice: match,
+            utteranceLang: match.lang || 'en-US',
+            defaultFallbackVoice,
+            isThaiMissing: false,
+          };
+        }
+      }
+      if (pool.length > 0) {
+        return {
+          voice: pool[0],
+          utteranceLang: pool[0].lang || 'en-US',
+          defaultFallbackVoice,
+          isThaiMissing: false,
+        };
+      }
     }
-  } else {
-    const preferredTh = candidates.find(
-      (v) =>
-        v.name.includes('Premwadee') ||
-        v.name.includes('Niwat') ||
-        v.name.includes('Kanya') ||
-        v.name.includes('Google')
-    );
-    if (preferredTh) return preferredTh;
+
+    return {
+      voice: candidates[0],
+      utteranceLang: candidates[0].lang || 'en-US',
+      defaultFallbackVoice,
+      isThaiMissing: false,
+    };
   }
 
-  return candidates[0];
+  // Thai voice lookup: th-TH -> th / th-* -> name matching Thai/ไทย -> system default voice
+  const thaiCandidates = voices.filter(isThaiVoice);
+  if (thaiCandidates.length > 0) {
+    const exactThTh = thaiCandidates.filter(
+      (v) => v.lang.toLowerCase().replace(/_/g, '-') === 'th-th'
+    );
+    const orderedCandidates = exactThTh.length > 0 ? exactThTh : thaiCandidates;
+    const localTh = orderedCandidates.filter((v) => v.localService);
+    const pools = localTh.length > 0 ? [localTh, orderedCandidates] : [orderedCandidates];
+
+    for (const pool of pools) {
+      const preferredTh = pool.find(
+        (v) =>
+          v.name.includes('Premwadee') ||
+          v.name.includes('Niwat') ||
+          v.name.includes('Kanya') ||
+          v.name.includes('Pattara') ||
+          v.name.includes('Google')
+      );
+      const chosen = preferredTh ?? pool[0];
+      if (chosen) {
+        return {
+          voice: chosen,
+          utteranceLang: chosen.lang || 'th-TH',
+          defaultFallbackVoice,
+          isThaiMissing: false,
+        };
+      }
+    }
+  }
+
+  // Fallback when no Thai voice is installed: use system default voice instead of going silent
+  return {
+    voice: defaultFallbackVoice,
+    utteranceLang: defaultFallbackVoice?.lang || 'th',
+    defaultFallbackVoice,
+    isThaiMissing: true,
+  };
 }
 
 function splitLongSegment(text: string, maxChars = 140): string[] {
@@ -371,8 +469,9 @@ function splitIntoBedtimeChunks(text: string, maxChars = 140): string[] {
 
 function speakChunk(
   chunk: string,
-  lang: 'th' | 'en',
+  utteranceLang: string,
   voiceObj: SpeechSynthesisVoice | undefined,
+  defaultFallbackVoice: SpeechSynthesisVoice | undefined,
   voiceTone: 'Kore' | 'Charon',
   sessionId: number,
   shouldContinue: () => boolean,
@@ -387,11 +486,13 @@ function speakChunk(
     }
 
     const utterance = new SpeechSynthesisUtterance(chunk);
-    utterance.lang = lang === 'th' ? 'th-TH' : 'en-US';
+    if (utteranceLang) {
+      utterance.lang = utteranceLang;
+    }
     if (voiceObj) {
       utterance.voice = voiceObj;
     }
-    utterance.rate = lang === 'th' ? 0.9 : 0.86;
+    utterance.rate = utteranceLang.toLowerCase().startsWith('th') ? 0.9 : 0.86;
     utterance.pitch = voiceTone === 'Charon' ? 0.92 : 1.02;
     utterance.volume = 0.95;
 
@@ -400,7 +501,8 @@ function speakChunk(
 
     let finished = false;
     let sawSpeaking = false;
-    const maxDurationMs = Math.max(8000, chunk.length * 260);
+    let quietTicksAfterSpeaking = 0;
+    const maxDurationMs = Math.max(10000, chunk.length * 320);
     const startedAt = Date.now();
 
     const cleanup = () => {
@@ -434,13 +536,16 @@ function speakChunk(
       }
       if (synth.speaking) {
         sawSpeaking = true;
+        quietTicksAfterSpeaking = 0;
+      } else if (sawSpeaking && !synth.pending && !synth.paused) {
+        quietTicksAfterSpeaking += 1;
       }
 
       const elapsed = Date.now() - startedAt;
       // Guard against browser speechSynthesis engines where onend misses or speak() finishes/drops silently
       if (
-        (sawSpeaking && !synth.speaking && !synth.pending && !synth.paused && elapsed > 450) ||
-        (!sawSpeaking && !synth.speaking && !synth.pending && !synth.paused && elapsed > 3500) ||
+        (sawSpeaking && quietTicksAfterSpeaking >= 3 && elapsed > 450) ||
+        (!sawSpeaking && !synth.speaking && !synth.pending && !synth.paused && elapsed > 4000) ||
         elapsed > maxDurationMs
       ) {
         cleanup();
@@ -468,10 +573,23 @@ function speakChunk(
       }
       if (
         allowVoiceRetry &&
-        voiceObj &&
         (event.error === 'voice-unavailable' || event.error === 'language-unavailable')
       ) {
-        void speakChunk(chunk, lang, undefined, voiceTone, sessionId, shouldContinue, false)
+        const nextVoice =
+          voiceObj && defaultFallbackVoice && voiceObj !== defaultFallbackVoice
+            ? defaultFallbackVoice
+            : undefined;
+        const nextLang = nextVoice?.lang || '';
+        void speakChunk(
+          chunk,
+          nextLang,
+          nextVoice,
+          defaultFallbackVoice,
+          voiceTone,
+          sessionId,
+          shouldContinue,
+          false
+        )
           .then(resolve)
           .catch(reject);
         return;
@@ -502,6 +620,7 @@ export async function speakWithDeviceVoice(options: {
   lang: 'th' | 'en' | 'bilingual';
   voiceTone: 'Kore' | 'Charon';
   shouldContinue: () => boolean;
+  onThaiVoiceStatus?: (hasThaiVoice: boolean) => void;
 }): Promise<boolean> {
   if (!isDeviceSpeechSupported()) {
     throw new Error('เบราว์เซอร์นี้ไม่รองรับเสียงอ่านจากอุปกรณ์');
@@ -516,7 +635,7 @@ export async function speakWithDeviceVoice(options: {
   const sessionId = speechSessionId;
   if (wasActive) {
     // Allow Chromium/WebKit a short beat after cancel() so the new utterance is never dropped
-    await new Promise((r) => window.setTimeout(r, 50));
+    await new Promise((r) => window.setTimeout(r, 80));
   }
   if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
 
@@ -541,14 +660,16 @@ export async function speakWithDeviceVoice(options: {
     segments.push({ text: options.text, lang: options.lang });
   }
 
-  // Chrome SpeechSynthesis keep-alive: pause + resume every 10s while speaking so long playback never stalls
+  // Chrome Desktop keep-alive: pause + resume every 10s while speaking so long playback never stalls
+  // Skip pause() on remote cloud voices (localService === false) since chunks are short (<10s) and pause() can cut remote streams
   const keepAliveTimer = window.setInterval(() => {
     if (speechSessionId !== sessionId || !options.shouldContinue()) {
       window.clearInterval(keepAliveTimer);
       return;
     }
     const synth = window.speechSynthesis;
-    if (synth.speaking) {
+    const activeVoice = activeUtterance?.voice;
+    if (synth.speaking && !synth.paused && (!activeVoice || activeVoice.localService)) {
       try {
         synth.pause();
         synth.resume();
@@ -561,15 +682,22 @@ export async function speakWithDeviceVoice(options: {
   try {
     for (let sIdx = 0; sIdx < segments.length; sIdx += 1) {
       const seg = segments[sIdx];
-      const voiceObj = pickVoice(voices, seg.lang, options.voiceTone);
-      const chunks = splitIntoBedtimeChunks(seg.text, 140);
+      const picked = pickVoice(voices, seg.lang, options.voiceTone);
+      if (seg.lang === 'th') {
+        options.onThaiVoiceStatus?.(!picked.isThaiMissing);
+      }
+
+      // Keep Thai chunks <= 90 chars (~5-9s) and English chunks <= 130 chars (~6-9s) so Chrome Desktop never hits its 15s cutoff
+      const maxChunkChars = seg.lang === 'th' ? 90 : 130;
+      const chunks = splitIntoBedtimeChunks(seg.text, maxChunkChars);
 
       for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
         if (speechSessionId !== sessionId || !options.shouldContinue()) return false;
         const ok = await speakChunk(
           chunks[cIdx],
-          seg.lang,
-          voiceObj,
+          picked.utteranceLang,
+          picked.voice,
+          picked.defaultFallbackVoice,
           options.voiceTone,
           sessionId,
           options.shouldContinue
